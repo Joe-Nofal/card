@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>Contact card</title>
+<style>
+:root {
+  --primary: #1B5E8C; --on-primary: #FFFFFF;
+  --surface: #FAFBFC; --on-surface: #191C1F; --muted: #43474C;
+  --card: #EDF0F4; --outline: #73777C;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: #9CCBF2; --on-primary: #00325A;
+    --surface: #121417; --on-surface: #E2E3E6; --muted: #C3C7CC;
+    --card: #1E2125; --outline: #8D9196;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; padding: 16px;
+  background: var(--surface); color: var(--on-surface);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Arabic", Arial, sans-serif;
+}
+main { max-width: 420px; margin: 0 auto; }
+.card { background: var(--card); border-radius: 16px; padding: 24px 20px; }
+h1 { font-size: 1.75rem; line-height: 1.25; margin: 0 0 4px; overflow-wrap: anywhere; }
+.sub { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere; }
+.row { padding: 8px 0; border-top: 1px solid var(--outline); overflow-wrap: anywhere; }
+.row:first-of-type { border-top: 0; }
+.label { display: block; font-size: 0.875rem; color: var(--muted); }
+.row a { color: var(--primary); display: inline-block; min-height: 44px; line-height: 44px; font-weight: 600; text-decoration: none; }
+.row a:hover, .row a:focus { text-decoration: underline; }
+.row .text { display: block; padding: 4px 0; }
+.actions { margin-top: 20px; text-align: center; }
+button.save {
+  width: 100%; min-height: 48px; padding: 0 16px; border: 0; border-radius: 24px;
+  background: var(--primary); color: var(--on-primary);
+  font: inherit; font-weight: 700; cursor: pointer;
+}
+button.save:focus-visible, a:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+.hint { margin: 4px 0 0; color: var(--muted); font-size: 0.9375rem; }
+.msg { margin: 0; padding: 24px 4px; text-align: center; color: var(--on-surface); }
+footer { margin: 20px 4px 0; text-align: center; font-size: 0.875rem; color: var(--muted); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <section id="card" class="card" hidden>
+    <h1 id="name" dir="auto"></h1>
+    <p id="sub" class="sub" dir="auto" hidden></p>
+    <div id="rows"></div>
+    <div class="actions">
+      <button type="button" class="save" id="save">Save contact</button>
+      <p class="hint">If it saved to Downloads, open the file there and tap Create New Contact.</p>
+    </div>
+  </section>
+  <p id="none" class="msg" hidden>No contact in this link. Ask the person to tap again or scan their QR.</p>
+  <footer>Shared with NFC Contact. Your details stay in this link; this page stores nothing.</footer>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  function $(id) { return document.getElementById(id); }
+
+  function showNone() {
+    $('card').hidden = true;
+    $('none').hidden = false;
+  }
+
+  // ---- decode: #v1.<base64url of UTF-8 vCard> -------------------------------------------------
+  function decodeHash(hash) {
+    var m = /^#v1\.([A-Za-z0-9_-]+)$/.exec(hash || '');
+    if (!m) return null;
+    var b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    var text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return /BEGIN:VCARD/i.test(text) ? text : null;
+  }
+
+  // ---- parse the vCard 3.0 that core/VCardBuilder.kt writes -----------------------------------
+  function unfold(text) {
+    return text.replace(/\r?\n[ \t]/g, '').split(/\r?\n/).filter(function (l) { return l.length > 0; });
+  }
+  function unescapeText(s) {
+    return s.replace(/\\([\\,;nN])/g, function (_, c) { return (c === 'n' || c === 'N') ? '\n' : c; });
+  }
+  // split on ';' not preceded by a backslash, then unescape each part
+  function splitComponents(s) {
+    var parts = [], cur = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s[i];
+      if (c === '\\' && i + 1 < s.length) { cur += c + s[i + 1]; i++; }
+      else if (c === ';') { parts.push(cur); cur = ''; }
+      else cur += c;
+    }
+    parts.push(cur);
+    return parts.map(unescapeText);
+  }
+
+  function parse(text) {
+    var card = { fn: '', n: [], org: '', title: '', tels: [], emails: [], urls: [], adrs: [], note: '' };
+    unfold(text).forEach(function (line) {
+      var colon = line.indexOf(':');
+      if (colon < 1) return;
+      var head = line.slice(0, colon), value = line.slice(colon + 1);
+      var bits = head.split(';');
+      var prop = bits[0].toUpperCase();
+      var types = [];
+      bits.slice(1).forEach(function (p) {
+        var kv = p.split('=');
+        if (kv[0].toUpperCase() === 'TYPE' && kv[1]) {
+          kv[1].split(',').forEach(function (t) { types.push(t.toUpperCase()); });
+        }
+      });
+      switch (prop) {
+        case 'FN': card.fn = unescapeText(value); break;
+        case 'N': card.n = splitComponents(value); break;
+        case 'ORG': card.org = splitComponents(value).filter(Boolean).join(', '); break;
+        case 'TITLE': card.title = unescapeText(value); break;
+        case 'TEL': card.tels.push({ types: types, value: unescapeText(value) }); break;
+        case 'EMAIL': card.emails.push({ types: types, value: value.trim() }); break;
+        case 'URL': card.urls.push(value.trim()); break;
+        case 'ADR':
+          card.adrs.push({ types: types, value: splitComponents(value).map(function (x) { return x.trim(); }).filter(Boolean).join(', ') });
+          break;
+        case 'NOTE': card.note = unescapeText(value); break;
+      }
+    });
+    if (!card.fn && card.n.length) card.fn = [card.n[1], card.n[0]].filter(Boolean).join(' ');
+    return card;
+  }
+
+  // ---- render (textContent only; hrefs only from safe schemes) --------------------------------
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function row(label, node) {
+    var r = el('div', 'row');
+    if (label) r.appendChild(el('span', 'label', label));
+    r.appendChild(node);
+    return r;
+  }
+  function link(text, href) {
+    var a = el('a', null, text);
+    a.setAttribute('href', href);
+    a.setAttribute('dir', 'auto');
+    return a;
+  }
+  var PHONE = { CELL: 'Mobile', WORK: 'Work', HOME: 'Home', FAX: 'Fax', VOICE: 'Phone' };
+  function typeLabel(types, map, fallback) {
+    for (var i = 0; i < types.length; i++) if (map[types[i]]) return map[types[i]];
+    return fallback;
+  }
+  function safeWeb(u) {
+    if (/^https?:\/\//i.test(u)) return u;
+    if (/^[^\s:\/]+\.[^\s:\/]+/.test(u) && u.indexOf(':') < 0) return 'https://' + u;
+    return null;
+  }
+
+  function render(card) {
+    $('name').textContent = card.fn || 'Contact';
+    var sub = [card.title, card.org].filter(Boolean).join(' \u00B7 ');
+    $('sub').textContent = sub;
+    $('sub').hidden = !sub;
+    var rows = $('rows');
+    card.tels.forEach(function (t) {
+      var digits = t.value.replace(/[^0-9+*#]/g, '');
+      if (!digits) return;
+      rows.appendChild(row(typeLabel(t.types, PHONE, 'Phone'), link(t.value, 'tel:' + digits)));
+    });
+    card.emails.forEach(function (m) {
+      if (!m.value) return;
+      var lbl = m.types.indexOf('WORK') >= 0 ? 'Work email' : m.types.indexOf('HOME') >= 0 ? 'Personal email' : 'Email';
+      rows.appendChild(row(lbl, link(m.value, 'mailto:' + encodeURIComponent(m.value).replace(/%40/g, '@'))));
+    });
+    card.urls.forEach(function (u) {
+      if (!u) return;
+      var href = safeWeb(u);
+      rows.appendChild(row('Website', href ? link(u, href) : el('span', 'text', u)));
+    });
+    card.adrs.forEach(function (a) {
+      if (!a.value) return;
+      var lbl = a.types.indexOf('WORK') >= 0 ? 'Work address' : a.types.indexOf('HOME') >= 0 ? 'Home address' : 'Address';
+      var t = el('span', 'text', a.value); t.setAttribute('dir', 'auto');
+      rows.appendChild(row(lbl, t));
+    });
+    if (card.note) {
+      var n = el('span', 'text', card.note); n.setAttribute('dir', 'auto');
+      rows.appendChild(row('Note', n));
+    }
+    $('card').hidden = false;
+    $('none').hidden = true;
+  }
+
+  // ---- save ------------------------------------------------------------------------------------
+  function fileName(name) {
+    var s = (name || '').replace(/[\\\/:*?"<>|\u0000-\u001F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim();
+    return (s || 'contact') + '.vcf';
+  }
+
+  function start() {
+    var vcard = null;
+    try { vcard = decodeHash(location.hash); } catch (e) { vcard = null; }
+    if (!vcard) { showNone(); return; }
+    var card;
+    try { card = parse(vcard); render(card); } catch (e) { showNone(); return; }
+
+    $('save').addEventListener('click', function () {
+      try {
+        var blob = new Blob([vcard], { type: 'text/vcard;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = fileName(card.fn);
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 60000);
+      } catch (e) {
+        // nothing else to try; the hint line below the button still applies
+      }
+    });
+  }
+
+  try { start(); } catch (e) { showNone(); }
+  window.addEventListener('hashchange', function () { location.reload(); });
+})();
+</script>
+</body>
+</html>
